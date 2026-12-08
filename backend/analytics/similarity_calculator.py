@@ -45,6 +45,8 @@ class PlagiarismDetector:
         Returns:
             Dict mapping flagged item indices to warning messages.
         """
+        if settings.APP_MODE == "mock":
+            return {}
         if not generated_items or not published_items:
             return {}
 

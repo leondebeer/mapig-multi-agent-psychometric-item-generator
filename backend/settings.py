@@ -63,7 +63,15 @@ class Settings(BaseSettings):
 
     # Anthropic Claude (used for validation)
     CLAUDE_API_KEY: Optional[str] = Field(default=None)
+    # When set, Claude routes through this OpenAI-compatible endpoint (e.g. OpenRouter)
+    CLAUDE_BASE_URL: Optional[str] = Field(default=None)
     VALIDATOR_MODEL: str = "claude-opus-4-6"  # Highest accuracy for validation
+    CLAUDE_MAIN_MODEL: str = "claude-sonnet-4-5"
+    AUX_OPENAI_MODEL: str = "gpt-5.4-mini"
+    ITEM_WRITER_BASE_URL: Optional[str] = None
+    ITEM_WRITER_MODEL: Optional[str] = None
+    ITEM_WRITER_API_KEY: str = "local"
+    OPENAI_TEMPERATURE: Optional[float] = 0.2  # None leaves the model's default, which models that accept only their default temperature need
 
     # Web search (optional)
     SEARCH_PROVIDER: str = "perplexity"  # local | perplexity | hybrid
@@ -138,6 +146,19 @@ class Settings(BaseSettings):
     PFA_RECOVERY_GOOD: float = 0.80
     PFA_RECOVERY_ACCEPTABLE: float = 0.60
 
+    # Fix: drop near-duplicate items (embedding cosine) before final output.
+    # The meta-editor only catches exact-string duplicates.
+    DEDUP_ENABLED: bool = True
+    DEDUP_THRESHOLD: float = 0.85  # Cosine similarity at/above which two items are duplicates
+
+    # Derivative guard: detect items that reproduce published instrument text
+    # verbatim/near-verbatim and regenerate them. Fix for the "verbatim/near-
+    # verbatim reproduction" finding (e.g. SWLS "conditions of my life are
+    # excellent" verbatim, UWES "My job inspires me" -> "My work inspires me").
+    DERIVATIVE_GUARD_ENABLED: bool = True
+    DERIVATIVE_GUARD_THRESHOLD: float = 0.80  # Normalized lexical similarity at/above which an item is a near-copy
+    DERIVATIVE_GUARD_MAX_RETRIES: int = 2
+
     # Phase 15: Expert Panel
     EXPERT_PANEL_ENABLED: bool = True
     EXPERT_PANEL_DEBATE_ROUNDS: int = 1  # 0 disables debate; 1 = single revision round
@@ -195,6 +216,8 @@ class Settings(BaseSettings):
         'CLAUDE_API_KEY',
         'MAPIG_API_KEY',
         'VALIDATOR_MODEL',
+        'CLAUDE_MAIN_MODEL',
+        'AUX_OPENAI_MODEL',
         'SEARCH_PROVIDER',
         'PERPLEXITY_API_KEY',
         'PERPLEXITY_BASE_URL',

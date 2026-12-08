@@ -19,7 +19,7 @@ from backend.agents.sanitizer import (
 )
 from backend.agents.bias_reviewer import review_bias
 from backend.agents.critic import decide as critic_decide
-from backend.agents.item_writer import write_items
+from backend.agents.item_writer import assign_by_facet, regeneration_quota, write_items
 from backend.agents.linguistic_reviewer import review_linguistic
 from backend.agents.meta_editor import DISCARDED_PASS_PREFIX, revise_items
 from backend.agents.retrieval_agent import retrieve_evidence
@@ -367,6 +367,8 @@ def _check_item_diversity(items: List[DraftItem]) -> None:
     """
     if len(items) < 3:
         return
+    if settings.APP_MODE == "mock":
+        return
     try:
         from openai import OpenAI
         import numpy as np
@@ -415,6 +417,98 @@ def facet_mapper_node(state: GraphState) -> GraphState:
         }
 
 
+def _apply_derivative_guard(
+    items: List[DraftItem],
+    request: UserRequest,
+    evidence: List[EvidenceChunk],
+    facet_mapping,
+    base_state: dict,
+) -> tuple[dict, List[tuple]]:
+    """Regenerate items that reproduce published instrument text.
+
+    Mutates ``items`` in place, replacing flagged near-copies with regenerated
+    originals. ``base_state`` carries token counters as of the initial item write
+    so regeneration usage accumulates on top. Returns (token_update, audit).
+    """
+    from backend.agents.derivative_guard import find_derivative_items, load_published_library
+    from backend.agents.item_writer import merge_replacements, other_items_note, write_items
+
+    library = load_published_library()
+    if not library:
+        return {}, []
+
+    audit: List[tuple] = []
+    acc = dict(base_state)
+    token_update: dict = {}
+
+    for attempt in range(settings.DERIVATIVE_GUARD_MAX_RETRIES):
+        flagged = find_derivative_items(items, library, settings.DERIVATIVE_GUARD_THRESHOLD)
+        if not flagged:
+            break
+        audit.extend(flagged)
+        for (i, match, instrument, ratio) in flagged:
+            logger.warning(
+                "DERIVATIVE_GUARD attempt=%d ratio=%.3f instrument=%s\n  item=%r\n  match=%r",
+                attempt, ratio, instrument, items[i].item_text, match,
+            )
+
+        indices = [i for (i, *_rest) in flagged]
+        forbidden = "\n".join(f"- {m}" for (_i, m, _inst, _r) in flagged)
+        feedback = (
+            "ORIGINALITY REGENERATION REQUIRED. Rewrite these items from scratch using "
+            "a different angle and wording. Do NOT reproduce these published phrasings:\n"
+            + forbidden
+        )
+        note = other_items_note(items, indices)
+        modified = request.model_copy(deep=True)
+        modified.human_feedback = feedback + ("\n\n" + note if note else "")
+        modified.previous_items = [items[i].item_text for i in indices]
+        modified.item_count = len(indices)
+
+        replaced = [items[i] for i in indices]
+        resp, usage = write_items(
+            modified, evidence, facet_mapping=facet_mapping,
+            quota=regeneration_quota(replaced, facet_mapping),
+        )
+        items[:] = merge_replacements(items, indices, assign_by_facet(replaced, resp.items))
+
+        token_update = _accumulate_tokens(acc, usage)
+        acc.update(token_update)
+
+    return token_update, audit
+
+
+def _keep_unrepeated(before: List[DraftItem], after: List[DraftItem], source: str) -> List[DraftItem]:
+    """Undo any revision that makes an item repeat another item of the scale."""
+    from backend.agents.item_writer import _unique_items, merge_replacements
+
+    if len(before) != len(after):
+        return _unique_items(list(after))
+    changed = [i for i, (b, a) in enumerate(zip(before, after)) if b.item_text != a.item_text]
+    return merge_replacements(list(before), changed, [after[i] for i in changed], source=source)
+
+
+def _guard_items(items: List[DraftItem], state: GraphState, token_update: dict) -> dict:
+    """Rewrite near-copies of published items in place and add the rewrite tokens to ``token_update``."""
+    if settings.APP_MODE == "mock" or not settings.DERIVATIVE_GUARD_ENABLED or not items:
+        return token_update
+    if _remaining_seconds(state) < 60:
+        logger.warning("DERIVATIVE_GUARD skipped: %.0fs left, final check will delete any copy", _remaining_seconds(state))
+        return token_update
+    try:
+        guard_tokens, _audit = _apply_derivative_guard(
+            items,
+            state["user_request"],
+            state.get("evidence", []),
+            state.get("facet_mapping"),
+            {**state, **token_update},
+        )
+        return {**token_update, **guard_tokens}
+    except Exception as e:  # noqa: BLE001 — guard must never break generation
+        logger.warning("DERIVATIVE_GUARD failed: %s", e)
+        return token_update
+
+
 def item_writer_node(state: GraphState) -> GraphState:
     with step("item_writer_node", state):
         logger.info("ELAPSED %.0fs at item_writer_node", _VERCEL_MAX_DURATION - _remaining_seconds(state))
@@ -428,6 +522,11 @@ def item_writer_node(state: GraphState) -> GraphState:
             overgenerate=overgenerate,
         )
         token_update = _accumulate_tokens(state, usage)
+
+        # Derivative guard: regenerate items that reproduce published instrument
+        # text (verbatim/near-verbatim) before they flow into validation.
+        if resp is not None:
+            token_update = _guard_items(resp.items, state, token_update)
 
         # Non-blocking diversity check (warning only)
         if settings.APP_MODE != "mock" and resp is not None:
@@ -584,6 +683,10 @@ def validation_node(state: GraphState) -> Command[Literal["regenerate_items_node
                         "QUALITY_GATE_FALLBACK forced top-%d items below threshold scores=%s pass_threshold=%.1f",
                         len(passing), forced_scores, _PASS_THRESHOLD,
                     )
+                passing = _restore_facet_floor_at_gate(
+                    validation_results, passing, state.get("draft_items", []),
+                    state["user_request"].min_items_per_facet, state.get("facet_mapping"),
+                )
                 # Update draft_items to only include surviving items
                 surviving_indices = {v.item_index for v in passing}
                 draft_items = state.get("draft_items", [])
@@ -646,7 +749,7 @@ def regenerate_items_node(state: GraphState) -> GraphState:
     """Regenerate only items that failed validation."""
     with step("regenerate_items_node", state):
         logger.info("ELAPSED %.0fs at regenerate_items_node", _VERCEL_MAX_DURATION - _remaining_seconds(state))
-        from backend.agents.item_writer import write_items
+        from backend.agents.item_writer import merge_replacements, other_items_note, write_items
 
         validation_results = state.get("validation_results", [])
         draft_items = state.get("draft_items", [])
@@ -663,23 +766,22 @@ def regenerate_items_node(state: GraphState) -> GraphState:
                 feedback_text += f"  - {dim_score.dimension} ({dim_score.score}/10): {dim_score.reasoning}\n"
 
         # Create modified request with feedback
+        note = other_items_note(draft_items, failed_indices)
         modified_request = state["user_request"].model_copy(deep=True)
-        modified_request.human_feedback = feedback_text
+        modified_request.human_feedback = feedback_text + ("\n\n" + note if note else "")
         modified_request.previous_items = [draft_items[i].item_text for i in failed_indices]
         modified_request.item_count = len(failed_indices)
 
-        # Regenerate failed items (preserve facet guidance)
+        replaced = [draft_items[i] for i in failed_indices]
         resp, usage = write_items(
             modified_request,
             state.get("evidence", []),
             facet_mapping=state.get("facet_mapping"),
+            quota=regeneration_quota(replaced, state.get("facet_mapping")),
         )
         token_update = _accumulate_tokens(state, usage)
 
-        # Merge: keep accepted items, replace failed items
-        merged_items = draft_items.copy()
-        for idx, new_item in zip(failed_indices, resp.items):
-            merged_items[idx] = new_item
+        merged_items = merge_replacements(draft_items, failed_indices, assign_by_facet(replaced, resp.items))
 
         return {
             "draft_items": merged_items,
@@ -907,8 +1009,11 @@ def meta_editor_node(state: GraphState) -> GraphState:
         history = list(state.get("iteration_history", []))
         history.append(snapshot)
 
+        revised = _keep_unrepeated(state.get("draft_items", []), list(resp.revised_items), "meta_editor")
+        token_update = _guard_items(revised, state, token_update)
+
         return {
-            "draft_items": resp.revised_items,
+            "draft_items": revised,
             "revision_plan": resp.revision_plan,
             "iteration_history": history,
             # Clear comments so each iteration reflects current draft only.
@@ -917,6 +1022,94 @@ def meta_editor_node(state: GraphState) -> GraphState:
             "content_comments": [],
             **token_update,
         }
+
+
+def _restore_facet_floor_at_gate(validation_results, passing, draft_items, floor, facet_mapping):
+    """Keep the best-scoring dropped items of any facet that the quality gate pushed below the floor."""
+    if not facet_mapping or facet_mapping.is_unidimensional or len(facet_mapping.facets) < 2:
+        return passing
+
+    def facet_of(v):
+        return draft_items[v.item_index].facet_name if 0 <= v.item_index < len(draft_items) else None
+
+    kept = list(passing)
+    kept_idx = {v.item_index for v in kept}
+    for facet in facet_mapping.facets:
+        have = sum(1 for v in kept if facet_of(v) == facet.facet_name)
+        spare = sorted(
+            (v for v in validation_results if v.item_index not in kept_idx and facet_of(v) == facet.facet_name),
+            key=lambda v: v.weighted_score,
+            reverse=True,
+        )
+        for v in spare[: max(0, floor - have)]:
+            kept.append(v)
+            kept_idx.add(v.item_index)
+    if len(kept) > len(passing):
+        logger.warning("QUALITY_GATE_FACET_FLOOR restored=%d floor=%d", len(kept) - len(passing), floor)
+    return sorted(kept, key=lambda v: v.item_index)
+
+
+def _enforce_facet_floor(
+    kept: list,
+    original: list,
+    dropped_indices: list,
+    min_per_facet: int,
+) -> tuple[list, list[int], list[str]]:
+    """Restore dropped near-duplicates so no facet falls below ``min_per_facet``.
+
+    ``deduplicate_items`` removes near-duplicates without facet bookkeeping, so a
+    facet can collapse below its identification floor (3 items) and trigger a
+    Heywood case. Re-add the earliest-dropped items of any under-populated facet
+    (in original order) until every facet meets the floor. A facet that still
+    cannot reach the floor (its pre-dedup count was already below it) surfaces a
+    warning. Returns ``(final_items, still_dropped, warnings)``.
+    """
+    if min_per_facet <= 1 or not dropped_indices:
+        return kept, dropped_indices, []
+
+    from backend.agents.item_writer import duplicate_key
+
+    dropped_set = set(dropped_indices)
+    kept_texts = {duplicate_key(it.item_text) for it in kept}
+    counts: dict[str, int] = {}
+    for it in kept:
+        key = it.facet_name or ""
+        counts[key] = counts.get(key, 0) + 1
+
+    dropped_by_facet: dict[str, list[int]] = {}
+    for i in dropped_indices:
+        key = original[i].facet_name or ""
+        dropped_by_facet.setdefault(key, []).append(i)
+
+    restore: list[int] = []
+    warnings: list[str] = []
+    for key, count in counts.items():
+        if count >= min_per_facet:
+            continue
+        candidates = [
+            i for i in dropped_by_facet.get(key, [])
+            if duplicate_key(original[i].item_text) not in kept_texts
+        ]
+        need = min_per_facet - count
+        take = candidates[:need]
+        restore.extend(take)
+        if len(take) < need:
+            warnings.append(
+                f"facet '{key or '(none)'}' has {count} item(s) after dedup "
+                f"(floor {min_per_facet}); {len(take)} recoverable — facet remains "
+                f"under-identified"
+            )
+
+    if not restore:
+        return kept, dropped_indices, warnings
+
+    restore_set = set(restore)
+    final = [
+        it for i, it in enumerate(original)
+        if i not in dropped_set or i in restore_set
+    ]
+    still_dropped = [i for i in dropped_indices if i not in restore_set]
+    return final, still_dropped, warnings
 
 
 def _droppable_position(
@@ -1152,8 +1345,10 @@ def expert_revision_node(state: GraphState) -> GraphState:
             logger.info(
                 "EXPERT_REVISION applied edits=%d", len(resp.revision_plan.edits)
             )
+            revised = _keep_unrepeated(state.get("draft_items", []), list(resp.revised_items), "expert_revision")
+            token_update = _guard_items(revised, state, token_update)
             return {
-                "draft_items": resp.revised_items,
+                "draft_items": revised,
                 **token_update,
             }
         except Exception as e:
@@ -1330,8 +1525,107 @@ def finalize_node(state: GraphState) -> GraphState:
                 logger.warning("FINALIZE_PFA_FALLBACK failed: %s", e)
                 pfa_result_for_output = None
 
+        # Fix: drop near-duplicate items (embedding cosine > threshold) before
+        # final output. The meta-editor only catches exact-string duplicates, so
+        # near-duplicates from the item writer (esp. under overlapping facets)
+        # previously shipped straight through.
+        deduped_items = enriched_items
+        dedup_dropped: List[int] = []
+        if settings.DEDUP_ENABLED and len(enriched_items) >= 3:
+            try:
+                from backend.agents.deduplicator import deduplicate_items
+                deduped_items, dedup_dropped = deduplicate_items(
+                    enriched_items, threshold=settings.DEDUP_THRESHOLD,
+                )
+                if dedup_dropped:
+                    logger.warning(
+                        "FINALIZE_DEDUP dropped %d near-duplicate items: %s",
+                        len(dedup_dropped), dedup_dropped,
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("FINALIZE_DEDUP failed: %s", e)
+
+        # Fix: enforce the per-facet minimum item floor after dedup. Dedup
+        # removes near-duplicates without facet bookkeeping, so a facet can
+        # collapse below its identification floor (3 items → Heywood case).
+        # Restore dropped items for under-populated facets and surface a warning.
+        dedup_warnings: List[str] = []
+        if (
+            settings.DEDUP_ENABLED
+            and dedup_dropped
+            and not bool(getattr(state.get("facet_mapping"), "is_unidimensional", False))
+        ):
+            try:
+                _min_per_facet = int(getattr(user_request, "min_items_per_facet", 3) or 3)
+                deduped_items, dedup_dropped, dedup_warnings = _enforce_facet_floor(
+                    deduped_items, enriched_items, dedup_dropped, _min_per_facet,
+                )
+                for w in dedup_warnings:
+                    logger.warning("FINALIZE_FACET_FLOOR: %s", w)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("FINALIZE_FACET_FLOOR failed: %s", e)
+
+        if dedup_warnings:
+            audit.warnings = list(audit.warnings or []) + dedup_warnings
+
+        # Derivative guard (final safety net): drop any item that still reproduces
+        # published instrument text after all revision passes. Runs last so the
+        # meta-editor cannot re-introduce near-copies after the early regeneration.
+        if settings.DERIVATIVE_GUARD_ENABLED and settings.APP_MODE != "mock":
+            try:
+                from backend.agents.derivative_guard import find_derivative_items, load_published_library
+                _lib = load_published_library()
+                if _lib:
+                    _flagged = find_derivative_items(deduped_items, _lib, settings.DERIVATIVE_GUARD_THRESHOLD)
+                    if _flagged:
+                        _drop_idx = {i for (i, *_rest) in _flagged}
+                        logger.warning(
+                            "FINALIZE_DERIVATIVE_GUARD dropping %d near-copy item(s): %s",
+                            len(_flagged),
+                            [(deduped_items[i].item_text, m, round(r, 3)) for (i, m, _inst, r) in _flagged],
+                        )
+                        deduped_items = [it for j, it in enumerate(deduped_items) if j not in _drop_idx]
+                        audit.warnings = list(audit.warnings or []) + [
+                            f"derivative_guard: dropped {len(_flagged)} item(s) that reproduced published instrument text"
+                        ]
+                        _floor = int(getattr(user_request, "min_items_per_facet", 3) or 3)
+                        _counts: dict = {}
+                        for _it in deduped_items:
+                            _counts[_it.facet_name] = _counts.get(_it.facet_name, 0) + 1
+                        _facets = [f.facet_name for f in getattr(state.get("facet_mapping"), "facets", None) or []]
+                        for _name in _facets if len(_facets) > 1 else []:
+                            if _counts.get(_name, 0) < _floor:
+                                _msg = f"facet '{_name}' has {_counts.get(_name, 0)} item(s) after the final copy check (floor {_floor})"
+                                logger.warning("FINALIZE_DERIVATIVE_FLOOR: %s", _msg)
+                                audit.warnings = list(audit.warnings or []) + [_msg]
+            except Exception as e:  # noqa: BLE001 — guard must never break finalization
+                logger.warning("FINALIZE_DERIVATIVE_GUARD failed: %s", e)
+
+        if pfa_result_for_output is not None and (
+            [ld.item_text for ld in pfa_result_for_output.loadings] != [it.item_text for it in deduped_items]
+        ):
+            try:
+                if _remaining_seconds(state) < 30:
+                    raise TimeoutError(f"{_remaining_seconds(state):.0f}s left")
+                from backend.agents.pfa_estimator import run_pfa
+                pfa_result_for_output = run_pfa(
+                    deduped_items,
+                    facet_mapping=state.get("facet_mapping"),
+                    items_dropped=state.get("pfa_dropped_indices", []),
+                )
+                logger.warning(
+                    "FINALIZE_PFA_RESCORE final items=%d recovery=%s",
+                    len(deduped_items), pfa_result_for_output.factor_recovery_rate,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("FINALIZE_PFA_RESCORE failed: %s", e)
+                pfa_result_for_output = None
+                audit.warnings = list(audit.warnings or []) + [
+                    f"pfa: recovery not re-scored on the final items ({e}), so no recovery is reported"
+                ]
+
         out = FinalOutput(
-            final_items=enriched_items,
+            final_items=deduped_items,
             audit=audit,
             user_request=user_request,
             linguistic_feedback=linguistic_feedback,
@@ -1346,7 +1640,7 @@ def finalize_node(state: GraphState) -> GraphState:
         # Phase 10: Extract GPT-5.2 analytics toggle
         gpt52_enabled = user_request.use_gpt52_analytics if user_request and hasattr(user_request, "use_gpt52_analytics") else False
 
-        return {"final_output": out, "gpt52_analytics_enabled": gpt52_enabled}
+        return {"final_output": out, "pfa_pruning_result": pfa_result_for_output, "gpt52_analytics_enabled": gpt52_enabled}
 
 
 async def correlation_node(state: GraphState) -> GraphState:

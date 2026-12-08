@@ -283,22 +283,25 @@ async def generate_items_stream(
         raise HTTPException(status_code=503, detail="Graph not initialized")
     _reject_if_at_capacity()
 
-    # Validate API key for selected provider
-    if request.model_provider == "claude":
-        if not settings.CLAUDE_API_KEY:
-            raise HTTPException(
-                status_code=400,
-                detail="CLAUDE_API_KEY not configured. Add to .env or Vercel environment variables, or switch to OpenAI provider."
-            )
-    elif request.model_provider == "openai":
-        if not settings.OPENAI_API_KEY:
-            raise HTTPException(
-                status_code=400,
-                detail="OPENAI_API_KEY not configured. Add to .env or Vercel environment variables."
-            )
+    # Validate API key for selected provider (skipped in mock mode — no LLM calls)
+    if settings.APP_MODE != "mock":
+        if request.model_provider == "claude":
+            if not settings.CLAUDE_API_KEY:
+                raise HTTPException(
+                    status_code=400,
+                    detail="CLAUDE_API_KEY not configured. Add to .env or Vercel environment variables, or switch to OpenAI provider."
+                )
+        elif request.model_provider == "openai":
+            if not settings.OPENAI_API_KEY:
+                raise HTTPException(
+                    status_code=400,
+                    detail="OPENAI_API_KEY not configured. Add to .env or Vercel environment variables."
+                )
 
-    # Analytics always need OpenAI for embeddings (correlation + plagiarism detection)
-    if not settings.OPENAI_API_KEY:
+    # Analytics always need OpenAI for embeddings (correlation + plagiarism
+    # detection). In mock mode embeddings are deterministic and key-free, so
+    # analytics still run — only warn when a real run lacks the OpenAI key.
+    if not settings.OPENAI_API_KEY and settings.APP_MODE != "mock":
         logger.warning("OPENAI_API_KEY not configured — analytics (correlation, comparison) will be skipped")
 
     thread_id = x_thread_id or str(uuid.uuid4())

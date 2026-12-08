@@ -61,11 +61,14 @@ class UserRequest(BaseModel):
     )
 
     min_items_per_facet: conint(ge=1, le=10) = Field(
-        default=1,
+        default=3,
         description=(
-            "Floor the PFA pruner never takes a facet below (multi-dimensional constructs). "
-            "When facets times this floor exceeds item_count, the floor wins and more items "
-            "than item_count are returned."
+            "Minimum items a facet must retain (multi-dimensional constructs). "
+            "3 is the just-identification floor for a single factor; below it a "
+            "facet can collapse into a Heywood case. Enforced by the PFA pruner "
+            "AND the post-dedup finalize guard. When facets times this floor "
+            "exceeds item_count, the floor wins and more items than item_count "
+            "are returned."
         ),
     )
 
@@ -122,8 +125,8 @@ class UserRequest(BaseModel):
 
     # Construct dimensionality
     is_unidimensional: bool = Field(
-        default=True,
-        description="User's intended construct structure. If true, items target a single construct and sub-constructs are flagged for separate runs."
+        default=False,
+        description="User's intended construct structure. Defaults to False so multi-facet constructs are NOT silently collapsed to a single pool (the old True default made the facet mapper ignore multi-facet definitions). Set True only when the construct is genuinely unidimensional."
     )
 
     # Qualitative questions (Phase 18)
@@ -300,6 +303,16 @@ class FacetMapperResponse(BaseModel):
 ReviewType = Literal["linguistic", "bias", "content"]
 
 
+_SEVERITY_WORD_MAP = [
+    # Ordered most-specific first so "needs revision" wins over "revision".
+    ("critical", 5), ("blocking", 5), ("severe", 5),
+    ("high", 4), ("major", 4), ("significant", 4),
+    ("moderate", 3), ("medium", 3), ("needs revision", 3), ("revision", 3),
+    ("minor", 2), ("cosmetic", 2),
+    ("low", 1), ("nitpick", 1), ("trivial", 1),
+]
+
+
 class ReviewComment(BaseModel):
     """A single review comment produced by a specialist reviewer."""
 
@@ -313,8 +326,8 @@ class ReviewComment(BaseModel):
     issue: str = Field(
         ...,
         min_length=3,
-        max_length=210,  # ~30 words at 7 chars/word average
-        description="What is wrong and why it matters. Maximum 30 words.",
+        max_length=500,  # raised from 210: reviewers exceeded the cap and crashed validation (string_too_long)
+        description="What is wrong and why it matters. Maximum ~70 words.",
     )
     severity: conint(ge=1, le=5) = Field(
         ..., description="1=nitpick, 3=needs revision, 5=blocking"
@@ -324,6 +337,36 @@ class ReviewComment(BaseModel):
         max_length=300,  # room for a full replacement item (~40 words)
         description="Proposed replacement text, max 40 words. None for global/facet-level comments.",
     )
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _coerce_severity(cls, v):
+        """Coerce a malformed severity to a valid 1-5 int (finding 4.10).
+
+        Reviewer LLMs occasionally emit severity as a float (3.5), a word
+        ("high"), or omit it entirely. The strict conint then rejects it and the
+        whole run crashes with a LinguisticReviewResponse validation error.
+        Map any reasonable input to 1-5; fall back to 3 ("needs revision"),
+        the safest default.
+        """
+        if v is None:
+            return 3
+        if isinstance(v, bool):  # bool is an int subclass — handle before int
+            return 5 if v else 1
+        if isinstance(v, int):
+            return max(1, min(5, v))
+        if isinstance(v, float):
+            return max(1, min(5, int(round(v))))
+        if isinstance(v, str):
+            s = v.strip().lower()
+            try:
+                return max(1, min(5, int(round(float(s)))))
+            except (ValueError, TypeError):
+                pass
+            for word, val in _SEVERITY_WORD_MAP:
+                if word in s:
+                    return val
+        return 3
 
 
 class RevisionEdit(BaseModel):

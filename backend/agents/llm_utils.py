@@ -89,7 +89,7 @@ def truncate_review_comment_fields(data: dict) -> dict:
     for comment in data.get("comments", []) or []:
         if isinstance(comment, dict):
             if isinstance(comment.get("issue"), str):
-                comment["issue"] = comment["issue"][:210]
+                comment["issue"] = comment["issue"][:500]  # match ReviewComment.issue max_length (was 210 pre-fix)
             if isinstance(comment.get("suggested_edit"), str):
                 comment["suggested_edit"] = comment["suggested_edit"][:300]
     return data

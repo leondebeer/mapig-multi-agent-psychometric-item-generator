@@ -9,6 +9,7 @@ the existing OPENAI_API_KEY. All similarity surfaces share this model so
 adjacent statistics come from the same embedding space.
 """
 
+import hashlib
 import logging
 from typing import List, Optional
 
@@ -21,6 +22,33 @@ from backend.settings import settings
 logger = logging.getLogger("lmaig")
 
 EMBEDDING_MODEL = settings.EMBEDDING_MODEL
+
+_MOCK_EMBED_DIM = 512
+
+
+def _mock_embed_texts(texts: List[str]) -> np.ndarray:
+    """Deterministic feature-hashed embeddings for mock mode (no API call).
+
+    Hashes word tokens and character 3/4-grams into a fixed 512-d vector, so
+    lexically similar items land on similar vectors. Deterministic and key-free
+    — used only when APP_MODE=mock so the full UI renders without credentials.
+    """
+    vecs = np.zeros((len(texts), _MOCK_EMBED_DIM), dtype=np.float32)
+    for i, text in enumerate(texts):
+        t = text.lower()
+        for w in t.split():
+            h = hashlib.md5(("w:" + w).encode("utf-8")).digest()
+            idx = int.from_bytes(h[:4], "little") % _MOCK_EMBED_DIM
+            vecs[i, idx] += 1.0 if h[4] & 1 else -1.0
+        for n in (3, 4):
+            for j in range(len(t) - n + 1):
+                gram = t[j : j + n]
+                h = hashlib.md5(("c%d:%s" % (n, gram)).encode("utf-8")).digest()
+                idx = int.from_bytes(h[:4], "little") % _MOCK_EMBED_DIM
+                vecs[i, idx] += 1.0 if h[4] & 1 else -1.0
+    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+    norms = np.where(norms == 0, 1.0, norms)
+    return vecs / norms
 
 
 # TEMPORARY — remove with the Azure evaluation switch
@@ -73,6 +101,12 @@ async def embed_items(items: List[str], model: Optional[str] = None) -> np.ndarr
         items: List of item texts to embed
         model: OpenAI embedding model name; defaults to settings.EMBEDDING_MODEL.
     """
+    if settings.APP_MODE == "mock":
+        logger.info(
+            "EMBED_ITEMS mock mode — deterministic hashed embeddings (no API), items=%d",
+            len(items),
+        )
+        return _mock_embed_texts(items)
     kwargs, model_name, is_azure = _embedding_target(model)
     logger.info(
         "EMBED_ITEMS calling embeddings model=%s provider=%s items=%d",
@@ -102,6 +136,12 @@ def embed_items_sync(items: List[str], model: Optional[str] = None) -> np.ndarra
 
     Used by PFA estimator when called from sync graph nodes.
     """
+    if settings.APP_MODE == "mock":
+        logger.info(
+            "EMBED_ITEMS_SYNC mock mode — deterministic hashed embeddings (no API), items=%d",
+            len(items),
+        )
+        return _mock_embed_texts(items)
     kwargs, model_name, is_azure = _embedding_target(model)
     logger.info(
         "EMBED_ITEMS_SYNC calling embeddings model=%s provider=%s items=%d",

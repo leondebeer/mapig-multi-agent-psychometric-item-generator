@@ -105,6 +105,9 @@ def _search_perplexity_instrument(
     Returns:
         ComparisonInstrument if found and not blocked, None otherwise
     """
+    if settings.SEARCH_PROVIDER == "local":
+        log.info("INSTRUMENT_SEARCH skipped (SEARCH_PROVIDER=local — using defaults)")
+        return None
     if not settings.PERPLEXITY_API_KEY:
         log.warning("PERPLEXITY_INSTRUMENT_SEARCH skipped (no API key)")
         return None
